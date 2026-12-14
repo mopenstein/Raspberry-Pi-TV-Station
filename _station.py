@@ -9,19 +9,64 @@
 #	Fixed bug in get_video_tag function where it would return only a single word in a multi-word tag. Also fixed it to only search the basename of the file so that '@' in parent directory names doesn't cause false positives.
 #	Fixed bug in holiday detection, specifically for 'xmas'
 #	Increased minimum time from 0.1s to 0.666s to avoid too short timeouts when calculating commercial fill breaks.
-#	Add "except" rule to allow for schedule blocks to be skipped.
+#	Added "except" rule to allow for schedule blocks to be skipped.
+#	*.meta sidecar file added to support "bumpers" to allow for per-file bumper overrides (also supports commercials replacing *.commercial sidecar files).
 #
+# Example: Show Name%T(1425)%_NA_.mp4.meta
+#
+# {
+# 	# Optional list of commercial break timestamps in seconds (overrides .commercials files)
+# 	"commercials": [
+# 		185.63,
+# 		715.426,
+# 		1410.955
+# 	],
+#
+# 	"bumpers": {
+# 		# Set to true to disable all bumpers for this video (overrides everything)
+# 		"skip": false,
+#
+# 		# Accepts directory paths, direct video files, and special-word macros
+# 		# Omit a direction to fall back to directory/global rules, or use [] to disable it
+# 		"in": [
+# 			"%D[3]%/bumpers/christmas/in",
+# 			"%D[3]%/bumpers/specials/cabbage_patch_intro.mp4"
+# 		],
+# 		"out": [
+# 			"%D[3]%/bumpers/christmas/out",
+# 			"/media/pi/ssd_c/bumpers/shared/we_will_return.mp4"
+# 		],
+#
+# 		# Probability from 0.0 to 1.0 (supports eval_equation expressions; defaults to "1.0")
+# 		"chance": {
+# 			"in": "1.0",
+# 			"out": "clamp(0.0, 1.0, 0.5 + (day_of_week() * 0.05))"
+# 		}
+# 	}
+# }
+
+
 # settings version: 0.998
 #
 #	Added "commercials_delay_modifier" setting to allow for a real-world delay multiplier for media transition overhead (default is 0.5s).
 #	Added "except" field for times and commercials scheduling blocks.
 # 			A list of dictionaries containing standard times based rules ("between", "chance", "special", etc.)
 #
-#		Example that will execute the schedule block unless it is Thanksgiving:
+#		Example (OR) that will execute the schedule block unless it is Thanksgiving OR Christmas:
 #		{
 #			"name": ["path/to/normal/content"],
 #			"except":[
 #							{ "special": "thanksgiving" },
+#							{ "special": "christmas" }
+#					 ]
+#		}
+
+#		Example (AND + OR) that will execute the schedule block unless it is Christmas on a Sunday OR New Year's Day between 8:00 AM and 12:00 PM:
+#		{
+#			"name": ["path/to/normal/content"],
+#			"except":[
+#							{ "special": "christmas", "dayOfWeek": "sunday" },
+#							{ "special": "new years day", "start": "08:00", "end": "12:00" }
 #					 ]
 #		}
 
@@ -731,8 +776,8 @@ def play_video(source, commercials, max_commercials_per_break, start_pos, bumper
 
 	:return: None
 	"""
-	if os.path.splitext(source)[1].lower() == ".commercials":
-		report_error("PLAY_LOOP", ["Error", "Commercial file supplied as video file. Something aint right...", "SOURCE", str(source)])
+	if os.path.splitext(source)[1].lower() in (".commercials", ".meta"):
+		report_error("PLAY_LOOP", ["Error", "Sidecar file supplied as video file. Something aint right...", "SOURCE", str(source)])
 		return 2
 
 	global last_played_video_source 
@@ -1707,6 +1752,7 @@ def check_video_times(obj, channel=None, allow_chance=True):
 			# Except check
 			if time_item.get('except') is not None:
 				if isinstance(time_item['except'], list):
+					# Check if any of the except conditions match; if so, skip this time_item
 					if any(
 						is_dict(ex_item) and len(ex_item) > 0 and _matches_conditions(
 							ex_item, channel, allow_chance, now,
@@ -1761,7 +1807,7 @@ def get_video_tag(video_file):
 		return tag if tag else None
 	return None
 
-def generate_commercials_list(total_time_seconds, multiplier=50, max_remaining_time=10, prefilled_list=None):
+def generate_commercials_list(total_time_seconds, multiplier=50, max_remaining_time=10, total_breaks=None, prefilled_list=None):
 	"""
 	Fills total_time_seconds with random commercials.
 	Enforces a minimum floor of 5s to prevent zero-result queries on micro-intervals.
@@ -1815,16 +1861,33 @@ def get_args(index):
 		return sys.argv[index]
 	return None 
 
+def get_video_meta(source):
+	"""
+	Returns the parsed JSON metadata dictionary from a .meta sidecar file if it exists.
+
+	:param source: The source video file path.
+	:return: A dictionary of metadata or an empty dict if not found/invalid.
+	"""
+	meta_path = source + '.meta'
+	if os.path.isfile(meta_path):
+		try:
+			with open(meta_path, 'r') as temp_file:
+				lines = [line for line in temp_file if not line.lstrip().startswith('#')]
+				return json.loads(''.join(lines))
+		except Exception as e:
+			report_error("META", ["Failed to parse .meta file", "FILE", meta_path, "ERROR", str(e)])
+	return {}
+
 def get_commercials(source):
 	"""
-	Returns a list of times as defined in the commercial file from the specified source video file.
+	Returns a list of times as defined in the .meta or .commercials file from the specified source video file.
 
 	:param source: The source video file path.
 	:return: A list of commercials in seconds or an empty list if not found.
 	"""
-	#commercials file name must match exactly the source video with the file extension '.commercials'
-	#each line of a .commercials file will be the time of a commercial break in seconds (and milliseconds if required) ex: 620.34
-	#first line can be text and number to set a minimum length time for the video plus inserted commercials ex: length:MIN_LENGTH
+	file_meta = get_video_meta(source)
+	if 'commercials' in file_meta:
+		return [float(t) for t in file_meta['commercials'] if is_number(str(t))]
 
 	#load single file for all commercials
 	#usefull when commercial breaks aren't easily identifiable for a lot of episodes from a single show
@@ -2733,12 +2796,16 @@ def generate_bumpers_list(bumpers_in, bumpers_out, total, in_chance=1.0, out_cha
 	tout = []
 
 	for item in bumpers_in:
-		if os.path.exists(item):
+		if os.path.isdir(item):
 			tin += get_videos_from_dir_cached(item)
+		elif os.path.isfile(item):
+			tin.append(item)
 
 	for item in bumpers_out:
-		if os.path.exists(item):
+		if os.path.isdir(item):
 			tout += get_videos_from_dir_cached(item)
+		elif os.path.isfile(item):
+			tout.append(item)
 
 	for i in range(1, total):
 		if len(tin) > 0:
@@ -3267,32 +3334,66 @@ def prepare_commercials_and_bumpers(source, schedule):
 		bumpers_in_chance = 1.0
 		bumpers_out_chance = 1.0
 
-		if os.path.isdir(source_dir + "/bumpers/in"):
-			bumpers_in.append(source_dir + "/bumpers/in")
-		if os.path.isdir(source_dir + "/bumpers/out"):
-			bumpers_out.append(source_dir + "/bumpers/out")
+		file_meta = get_video_meta(source)
+		file_bmeta = file_meta.get('bumpers')
+		file_dmeta = source_dir + ("/" if source_dir != "" else "")
+		if file_bmeta:
+			printd("File bumper metadata found:", file_bmeta)
 
-		if 'bumpers' in meta and not os.path.isfile(source_dir + "/bumpers/skip"):
-			bmeta = meta['bumpers']
-			printd("Bumper metadata found:", bmeta)
+		if file_bmeta and file_bmeta.get('skip'):
+			printd("Skipping bumpers via file .meta:", source + ".meta")
+		else:
+			dir_skip = os.path.isfile(source_dir + "/bumpers/skip")
 
-			if 'in' in bmeta and (not os.path.isdir(source_dir + "/bumpers/in") or bmeta.get('show-override', {}).get('in')):
-				for item in bmeta['in']:
-					temp = replace_all_special_words(item)
-					if os.path.isdir(temp):
+			# --- IN BUMPERS ---
+			if file_bmeta and 'in' in file_bmeta:
+				for item in file_bmeta['in']:
+					temp = replace_all_special_words(item.replace("%SELF%", file_dmeta))
+					if os.path.isdir(temp) or os.path.isfile(temp):
 						bumpers_in.append(temp)
 					else:
-						report_error("BUMPERS", ["bumpers 'IN' directory does not exist", "SOURCE", source, "BUMPERS IN", temp])
-				bumpers_in_chance = bmeta.get('chance', {}).get('in', "1.0")
+						report_error("BUMPERS", ["file .meta bumpers 'IN' path does not exist", "FILE", source + ".meta", "BUMPERS IN", temp])
+				bumpers_in_chance = file_bmeta.get('chance', {}).get('in', "1.0")
+			else:
+				if os.path.isdir(source_dir + "/bumpers/in"):
+					bumpers_in.append(source_dir + "/bumpers/in")
 
-			if 'out' in bmeta and (not os.path.isdir(source_dir + "/bumpers/out") or bmeta.get('show-override', {}).get('out')):
-				for item in bmeta['out']:
-					temp = replace_all_special_words(item)
-					if os.path.isdir(temp):
+				if 'bumpers' in meta and not dir_skip:
+					bmeta = meta['bumpers']
+					printd("Bumper metadata found:", bmeta)
+
+					if 'in' in bmeta and (not os.path.isdir(source_dir + "/bumpers/in") or bmeta.get('show-override', {}).get('in')):
+						for item in bmeta['in']:
+							temp = replace_all_special_words(item.replace("%SELF%", file_dmeta))
+							if os.path.isdir(temp) or os.path.isfile(temp):
+								bumpers_in.append(temp)
+							else:
+								report_error("BUMPERS", ["bumpers 'IN' directory does not exist", "SOURCE", source, "BUMPERS IN", temp])
+						bumpers_in_chance = bmeta.get('chance', {}).get('in', "1.0")
+
+			# --- OUT BUMPERS ---
+			if file_bmeta and 'out' in file_bmeta:
+				for item in file_bmeta['out']:
+					temp = replace_all_special_words(item.replace("%SELF%", file_dmeta))
+					if os.path.isdir(temp) or os.path.isfile(temp):
 						bumpers_out.append(temp)
 					else:
-						report_error("BUMPERS", ["bumpers 'OUT' directory does not exist", "SOURCE", source, "BUMPERS OUT", temp])
-				bumpers_out_chance = bmeta.get('chance', {}).get('out', "1.0")
+						report_error("BUMPERS", ["file .meta bumpers 'OUT' path does not exist", "FILE", source + ".meta", "BUMPERS OUT", temp])
+				bumpers_out_chance = file_bmeta.get('chance', {}).get('out', "1.0")
+			else:
+				if os.path.isdir(source_dir + "/bumpers/out"):
+					bumpers_out.append(source_dir + "/bumpers/out")
+
+				if 'bumpers' in meta and not dir_skip:
+					bmeta = meta['bumpers']
+					if 'out' in bmeta and (not os.path.isdir(source_dir + "/bumpers/out") or bmeta.get('show-override', {}).get('out')):
+						for item in bmeta['out']:
+							temp = replace_all_special_words(item.replace("%SELF%", file_dmeta))
+							if os.path.isdir(temp) or os.path.isfile(temp):
+								bumpers_out.append(temp)
+							else:
+								report_error("BUMPERS", ["bumpers 'OUT' directory does not exist", "SOURCE", source, "BUMPERS OUT", temp])
+						bumpers_out_chance = bmeta.get('chance', {}).get('out', "1.0")
 
 		if bumpers_in or bumpers_out:
 			LAST_PROGRAMMING_SCHEDULE = schedule
@@ -3352,7 +3453,8 @@ def prepare_commercials_and_bumpers(source, schedule):
 		pregenerated_commercials_list = generate_commercials_list(
 			total_time_seconds=fill_time,
 			multiplier=get_setting(["commercials_fill_time_multiplier"], 50),
-			max_remaining_time=10
+			max_remaining_time=10,
+			total_breaks=len(commercials)
 		)
 
 		delay_modifier = get_setting(["commercials_delay_modifier"], 0.75) # calibrated transition overhead per clip

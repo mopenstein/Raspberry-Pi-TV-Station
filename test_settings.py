@@ -1168,7 +1168,7 @@ current_video_tag = None
 LAST_PROGRAMMING_SCHEDULE = None
 
 ############################ settings
-SETTINGS_VERSION = 0.997
+SETTINGS_VERSION	= 0.998 # the version of the "settings" this script supports
 
 if base_directory != "":
 	base_directory = base_directory + "/" if base_directory[-1] != "/" else base_directory
